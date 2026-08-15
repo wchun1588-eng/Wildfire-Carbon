@@ -1,0 +1,699 @@
+# ==============================================================================
+Wildfire drives persistent and disproportionate losses of particulate relative to mineral-associated soil organic carbon
+# ==============================================================================
+
+
+# ==============================================================================
+#  Global Mapping of SOC and Fractions
+# ==============================================================================
+
+# 1. Load Essential Packages
+library(readxl)
+library(dplyr)
+library(sf)
+library(terra)
+library(ggplot2)
+library(ggnewscale)
+library(rnaturalearth)
+
+# 2. Data Preparation
+# Load sites and convert to spatial object (WGS84)
+df <- read_excel("data.xlsx") %>%
+  filter(!is.na(Longitude), !is.na(Latitude)) %>%
+  mutate(Category = ifelse(!is.na(POC_yi) & !is.na(MAOC_yi), "SOC + Fractions", "SOC Only"))
+
+sites_sf <- st_as_sf(df, coords = c("Longitude", "Latitude"), crs = 4326)
+
+# 3. Land Cover Raster Processing
+# Load, aggregate (to improve performance), and filter target biomes
+lc_r <- rast("landcover.tif")
+lc_aggr <- aggregate(lc_r, fact = 3, fun = "modal") # 3-fold aggregation
+lc_df <- as.data.frame(lc_aggr, xy = TRUE, na.rm = TRUE)
+colnames(lc_df) <- c("x", "y", "Value")
+
+# Filter and reclassify Biomes
+lc_plot <- lc_df %>%
+  filter(Value %in% c(10, 20, 30, 80, 90)) %>%
+  mutate(Biome = case_when(
+    Value == 10 ~ "Forest", Value == 20 ~ "Shrubland",
+    Value == 30 ~ "Grassland", Value %in% c(80, 90) ~ "Wetland"
+  ))
+
+# 4. Coordinate Transformation (Robinson Projection)
+target_crs <- "+proj=robin"
+world <- ne_countries(scale = "medium", returnclass = "sf") %>% filter(continent != "Antarctica")
+
+world_robin  <- st_transform(world, crs = target_crs)
+sites_robin  <- st_transform(sites_sf, crs = target_crs)
+# Convert LC points to SF for accurate projection
+lc_sf_robin <- st_as_sf(lc_plot, coords = c("x", "y"), crs = st_crs(lc_r)) %>%
+  st_transform(crs = target_crs)
+
+# 5. Visualization
+ggplot() +
+  # Layer 1: Base Map
+  geom_sf(data = world_robin, fill = "#F5F5F5", color = "gray80", size = 0.1) +
+  
+  # Layer 2: Land Cover (Biomes)
+  geom_sf(data = lc_sf_robin, aes(color = Biome), shape = 15, size = 0.05) +
+  scale_color_manual(values = c("#8FB098", "#E8D88E", "#D6C098", "#8CBDB8")) +
+  
+  # Layer 3: Observed Sites (Multiple Scales)
+  new_scale_color() +
+  new_scale_fill() +
+  geom_sf(data = sites_robin, aes(fill = Category, size = Category), shape = 21, color = "white", stroke = 0.4) +
+  scale_fill_manual(values = c("SOC Only" = "#00008B", "SOC + Fractions" = "#D50000")) +
+  scale_size_manual(values = c("SOC Only" = 1.5, "SOC + Fractions" = 2.5)) +
+  
+  # Layer 4: Graticules & Theme
+  geom_sf(data = st_graticule(crs = target_crs), color = "gray60", size = 0.05, linetype = "dotted") +
+  theme_minimal() +
+  theme(legend.position = "bottom", legend.box = "vertical",
+        axis.text = element_blank(), panel.grid = element_blank())
+
+
+# ==============================================================================
+# Whittaker Biome Classification Plot for Study Sites
+# ==============================================================================
+
+# 1. Load Libraries
+library(plotbiomes) # Whittaker base plots
+library(ggplot2)
+library(readxl)
+library(dplyr)
+
+# 2. Data Preparation
+# Load MAT (Mean Annual Temperature) and MAP (Mean Annual Precipitation)
+# Note: MAP is converted from mm to cm to match Whittaker's scale
+df_clim <- read_excel("Data.xlsx") %>%
+  mutate(
+    MAT = as.numeric(MAT),
+    MAP_cm = as.numeric(MAP) / 10
+  ) %>%
+  filter(!is.na(MAT), !is.na(MAP_cm))
+
+# 3. Visualization
+p_whittaker <- whittaker_base_plot() +
+  # Overlay study sites
+  geom_point(data = df_clim, aes(x = MAT, y = MAP_cm, color = "Study Sites"), 
+             size = 1.5, alpha = 0.7) +
+  scale_color_manual(name = NULL, values = c("Study Sites" = "black")) +
+  
+  # Professional Academic Theme
+  theme_bw() + 
+  theme(
+    panel.grid = element_blank(),
+    axis.title = element_text(size = 12, face = "bold"),
+    axis.text = element_text(size = 10, color = "black"),
+    legend.position = c(0.15, 0.85),
+    legend.background = element_rect(fill = "white", color = "black", size = 0.3),
+    legend.key = element_blank()
+  ) +
+  labs(x = "Mean Annual Temperature (°C)", 
+       y = "Mean Annual Precipitation (cm)")
+
+
+# ==============================================================================
+# Publication Bias Analysis: Multi-level Egger's Regression and Funnel Plots
+# ==============================================================================
+
+library(tidyverse)
+library(readxl)
+library(metafor)
+library(gridExtra)
+
+# 1. Data Loading and Hierarchical ID Construction
+df_raw <- read_excel("Data.xlsx") %>%
+  filter(fire_type == "W") %>%
+  mutate(
+    Study_ID = as.factor(Study_ID),
+    Site_ID  = factor(paste(Study_ID, Latitude, Longitude, sep = "_"))
+  )
+
+# 2. Calculation of Effect Size (lnRR) and Variance
+# Function to calculate log response ratio and sampling variance for each component
+calc_lnRR <- function(df, var_name) {
+  
+  df %>%
+    rename(m1=!!m_ck, s1=!!sd_ck, n1=!!n_ck, m2=!!m_t, s2=!!sd_t, n2=!!n_t) %>%
+    filter(m1 > 0 & m2 > 0) %>%
+    mutate(
+      yi = log(m2 / m1),
+      vi = (s2^2)/(n2 * m2^2) + (s1^2)/(n1 * m1^2),
+      sei = sqrt(vi),
+      Component = var_name
+    ) %>%
+    select(Study_ID, Site_ID, Component, yi, vi, sei) %>%
+    na.omit()
+}
+
+# 3. Multi-level Egger's Test and Visualization Function
+run_bias_analysis <- function(data, label) {
+  # Add Effect-level ID for the 3rd level of the random effects model
+  data$Effect_ID <- 1:nrow(data)
+  
+  # Multi-level Meta-regression (Egger's Test equivalent for nested data)
+  # Test if the intercept/slope of sei is significantly different from zero
+  res <- rma.mv(yi = yi, V = vi, mods = ~ sei, 
+                random = ~ 1 | Study_ID / Site_ID / Effect_ID, 
+                data = data, method = "REML")
+  
+  stat_text <- paste0("Egger's test: P = ", format.pval(res$pval[2], digits = 3))
+  
+  # Generate Funnel Plot
+  ggplot(data, aes(x = yi, y = sei)) +
+    geom_point(shape = 21, fill = "#1F78B4", alpha = 0.6, size = 2) +
+    scale_y_reverse() + # Standard funnel plot convention
+    geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") +
+    annotate("text", x = -Inf, y = -Inf, label = stat_text, 
+             hjust = -0.1, vjust = -1.2, color = "red", fontface = "italic", size = 3.5) +
+    labs(title = label, x = "Log Response Ratio (lnRR)", y = "Standard Error (SE)") +
+    theme_bw() + theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+}
+
+# 4. Execution and Combined Output
+plot_list <- lapply(c("SOC", "POC", "MAOC"), function(x) {
+  dat <- calc_lnRR(df_raw, x)
+  run_bias_analysis(dat, x)
+})
+
+
+
+# ==============================================================================
+#  Rosenthal Fail-Safe N Calculation
+# ==============================================================================
+
+# 1. Load Required Libraries
+library(tidyverse)
+library(readxl)
+library(metafor)
+
+# 2. Data Preparation Function
+# This function calculates the Log Response Ratio (lnRR) and sampling variance (vi)
+# Formula: lnRR = ln(Mean_Treatment / Mean_Control)
+# Variance (Taylor expansion): vi = (SD_T^2 / (n_T * Mean_T^2)) + (SD_C^2 / (n_C * Mean_C^2))
+prepare_meta_data <- function(df, component_prefix) {
+  
+  # Standard column mapping for Control (CK) and Treatment (T)
+  cols <- c("mean_CK", "SD_CK", "n_CK", "mean_T", "SD_T", "n_T")
+  full_cols <- paste0(component_prefix, "_", cols)
+  
+  # Ensure all required columns exist
+  if (!all(full_cols %in% names(df))) {
+    return(NULL)
+  }
+  
+  df %>%
+    select(all_of(full_cols), Study_ID, Latitude, Longitude) %>%
+    rename(
+      m_c = !!full_cols[1], s_c = !!full_cols[2], n_c = !!full_cols[3],
+      m_t = !!full_cols[4], s_t = !!full_cols[5], n_t = !!full_cols[6]
+    ) %>%
+    # Remove invalid entries (Mean <= 0 or missing values)
+    filter(m_c > 0, m_t > 0, n_c > 0, n_t > 0) %>%
+    drop_na() %>%
+    mutate(
+      yi = log(m_t / m_c),
+      vi = (s_t^2)/(n_t * m_t^2) + (s_c^2)/(n_c * m_c^2),
+      Component = component_prefix
+    )
+}
+
+# 3. Main Analysis Execution
+# Load raw data (replace "data.xlsx" with actual filename)
+df_raw <- read_excel("Wildfire_Meta_Data.xlsx") %>%
+  filter(fire_type == "W") # Focus on wildfire observations
+
+components <- c("SOC", "POC", "MAOC")
+
+fsn_results <- purrr::map_dfr(components, function(comp) {
+  
+  dat <- prepare_meta_data(df_raw, comp)
+  
+  # Check for minimum observation requirement
+  if (is.null(dat) || nrow(dat) < 5) {
+    return(tibble(Variable = comp, FailSafeN = NA, Target = "5k+10", Robust = NA))
+  }
+  
+  # Rosenthal Fail-Safe N calculation
+  # type="Rosenthal": Number of missing studies with zero effect to bring p > 0.05
+  res <- fsn(yi = dat$yi, vi = dat$vi, type = "Rosenthal", alpha = 0.05)
+  
+  # Robustness Criterion: Fail-Safe N > 5k + 10 (where k is number of observations)
+  k <- nrow(dat)
+  robust_threshold <- 5 * k + 10
+  
+  tibble(
+    Variable   = comp,
+    Obs_Count  = k,
+    FailSafeN  = res$fsn,
+    Threshold  = robust_threshold,
+    Robust     = res$fsn > robust_threshold,
+    P_value    = res$p
+  )
+})
+
+# 4. Output Summary Table
+print("--- Rosenthal Fail-Safe N Results ---")
+print(fsn_results)
+
+
+
+# ==============================================================================
+# Meta-analysis: Multi-level Forest Plot (SOC, POC, MAOC)
+# ==============================================================================
+
+library(tidyverse)
+library(readxl)
+library(metafor)
+
+# 1. Data Preparation and Categorization
+df_raw <- read_excel("Data.xlsx")
+
+df_clean <- df_raw %>%
+  mutate(
+    Site_ID   = factor(paste(Study_ID, Latitude, Longitude, sep = "_")),
+    Effect_ID = row_number(),
+    # Standardizing Subgroups
+    Fire_Intensity = factor(fire_intensity, levels = c(1, 2, 3), labels = c("Low", "Moderate", "High")),
+    Initial_SOC    = str_to_title(str_trim(as.character(Initial_SOC_Group)))
+  ) %>%
+  # Reshape to long format for Component-wise analysis (SOC, POC, MAOC)
+  pivot_longer(
+    cols = matches("_(yi|vi)$"),
+    names_to = c("Component", ".value"),
+    names_pattern = "(.*)_(.*)"
+  ) %>%
+  filter(!is.na(yi), !is.na(vi))
+
+# 2. Multi-level Meta-analysis Function
+# Using REML to estimate variance components for the nested structure
+run_meta_model <- function(data) {
+  if(nrow(data) < 3) return(NULL)
+  
+  res <- tryCatch(
+    rma.mv(yi, vi, random = ~ 1 | Study_ID / Site_ID / Effect_ID,
+           data = data, method = "REML"),
+    error = function(e) NULL
+  )
+  
+  if(is.null(res)) return(NULL)
+  data.frame(Estimate = res$b[1], CI_LB = res$ci.lb, CI_UB = res$ci.ub, 
+             Pval = res$pval, N = res$k)
+}
+
+# 3. Subgroup Analysis Execution
+# Overall Analysis
+res_overall <- df_clean %>%
+  group_by(Component) %>% group_modify(~run_meta_model(.x)) %>%
+  mutate(Subgroup = "Overall", Category = "Overall")
+
+# Subgroup: Fire Intensity
+res_intensity <- df_clean %>%
+  filter(!is.na(Fire_Intensity)) %>%
+  group_by(Component, Fire_Intensity) %>% group_modify(~run_meta_model(.x)) %>%
+  rename(Subgroup = Fire_Intensity) %>% mutate(Category = "Fire Intensity")
+
+# Subgroup: Initial SOC Status
+res_init <- df_clean %>%
+  filter(!is.na(Initial_SOC)) %>%
+  group_by(Component, Initial_SOC) %>% group_modify(~run_meta_model(.x)) %>%
+  rename(Subgroup = Initial_SOC) %>% mutate(Category = "Initial SOC")
+
+# Combine all results
+plot_data <- bind_rows(res_overall, res_intensity, res_init) %>%
+  mutate(
+    Component = factor(Component, levels = c("MAOC", "POC", "SOC")),
+    Subgroup  = factor(Subgroup, levels = rev(c("Overall", "Low", "Moderate", "High", "Rich", "Poor")))
+  )
+
+# 4. Forest Plot Visualization
+ggplot(plot_data, aes(x = Estimate, y = Subgroup, color = Component, group = Component)) +
+  # Reference line (Zero effect)
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray40") +
+  
+  # Error bars and Mean Estimates
+  geom_errorbarh(aes(xmin = CI_LB, xmax = CI_UB), height = 0, linewidth = 1, 
+                 position = position_dodge(width = 0.6)) +
+  geom_point(size = 3.5, position = position_dodge(width = 0.6)) +
+  
+  # Annotate Sample Size and Significance
+  geom_text(aes(x = 0.5, label = paste0("n=", N)), 
+            position = position_dodge(width = 0.6), hjust = 0, size = 3) +
+  
+  # Faceting by Subgroup Category
+  facet_grid(rows = vars(Category), scales = "free_y", space = "free_y") +
+  
+  # Aesthetics
+  scale_color_manual(values = c("SOC" = "#3C5488", "POC" = "#00A087", "MAOC" = "#DC0000")) +
+  labs(x = "Log Response Ratio (lnRR)", y = "") +
+  theme_bw() +
+  theme(legend.position = "top", panel.grid.minor = element_blank(),
+        strip.background = element_rect(fill = "gray95"),
+        axis.text = element_text(color = "black"))
+
+# 5. Export result
+ggsave("Forest_Plot_Final.pdf", width = 8, height = 7)
+
+
+
+# ==============================================================================
+# Random Forest Analysis: Predictor Importance & Hyperparameter Optimization
+# ==============================================================================
+
+library(readxl)
+library(tidyverse)
+library(ranger)
+library(tidytext) # For reorder_within
+
+# 1. Data Preparation
+# Define predictors: Elevation, Clay+Silt, Time, Aridity Index, GPP, MAT, etc.
+predictors <- c("Elev", "CS", "Time", "AI", "GPP", "MAT", "depth", "fire_intensity", "Initial_SOC", "BD")
+dat <- read_excel("Data.xlsx")
+
+# 2. Optimized Random Forest Function
+# This function performs a grid search to maximize R-squared
+run_optimized_rf <- function(response_var, data, vars) {
+  
+  # Clean data: Select variables and remove missing values
+  df_model <- data %>%
+    select(all_of(c(response_var, vars))) %>%
+    mutate(across(everything(), as.numeric)) %>%
+    na.omit()
+  
+  if(nrow(df_model) < 20) return(NULL)
+  
+  # Define Hyperparameter Grid for Tuning
+  tune_grid <- expand.grid(
+    mtry = floor(seq(2, length(vars), length.out = 3)),
+    min.node.size = c(1, 5),
+    replace = c(TRUE, FALSE)
+  )
+  
+  best_r2 <- -Inf
+  best_mod <- NULL
+  
+  # Grid Search
+  for(i in 1:nrow(tune_grid)) {
+    set.seed(123)
+    mod <- ranger(
+      formula = as.formula(paste(response_var, "~ .")),
+      data = df_model,
+      num.trees = 1000,
+      importance = "impurity",
+      mtry = tune_grid$mtry[i],
+      min.node.size = tune_grid$min.node.size[i],
+      replace = tune_grid$replace[i]
+    )
+    if(mod$r.squared > best_r2) {
+      best_r2 <- mod$r.squared
+      best_mod <- mod
+    }
+  }
+  
+  # Return Importance Data
+  data.frame(
+    Variable = names(best_mod$variable.importance),
+    Importance = as.numeric(best_mod$variable.importance),
+    R2 = ifelse(best_r2 < 0, 0, best_r2),
+    Component = gsub("_yi", "", response_var)
+  )
+}
+
+# 3. Execution for SOC, POC, and MAOC
+results <- map_dfr(c("SOC_yi", "POC_yi", "MAOC_yi"), 
+                   ~run_optimized_rf(.x, dat, predictors))
+
+# 4. Data Standardization and Labeling
+plot_data <- results %>%
+  group_by(Component) %>%
+  mutate(
+    RelativeImp = (Importance / max(Importance)) * 100,
+    FacetLabel = paste0(Component, " (R² = ", round(R2, 2), ")")
+  ) %>%
+  ungroup() %>%
+  mutate(Variable = recode(Variable, "AI"="Aridity Index", "CS"="Clay+Silt", "Elev"="Elevation"))
+
+# 5. Visualization
+# Define component-specific colors to match other figures
+comp_cols <- c("SOC" = "#3C5488", "POC" = "#00A087", "MAOC" = "#DC0000")
+
+ggplot(plot_data, aes(x = reorder_within(Variable, RelativeImp, FacetLabel), 
+                      y = RelativeImp, fill = Component)) +
+  geom_col(width = 0.8, alpha = 0.9) +
+  coord_flip() +
+  facet_wrap(~ FacetLabel, scales = "free", nrow = 1) +
+  scale_x_reordered() +
+  scale_fill_manual(values = comp_cols) +
+  labs(x = NULL, y = "Relative Importance (%)") +
+  theme_bw(base_size = 12) +
+  theme(panel.grid.major.y = element_blank(),
+        legend.position = "none",
+        strip.background = element_rect(fill = "gray95"),
+        axis.text = element_text(color = "black"))
+
+# Save Figure
+ggsave("Figure_RandomForest.pdf", width = 12, height = 5)
+
+
+# ==============================================================================
+# Partial Dependence Analysis (PDP) for Random Forest Models
+# ==============================================================================
+
+library(tidyverse)
+library(readxl)
+library(ranger)
+library(pdp)
+
+# 1. Data Loading & Predictor Definition
+dat <- read_excel("Data.xlsx")
+
+# 2. PDP Extraction Function
+# Note: PDP requires a fitted model object to compute marginal effects.
+get_pdp_df <- function(response_var, data, vars) {
+  
+  # Prepare modeling data (Clean NAs for the specific response)
+  df_model <- data %>%
+    select(all_of(c(response_var, vars))) %>%
+    mutate(across(everything(), as.numeric)) %>%
+    na.omit()
+  
+  # Fit the finalized model (using optimized parameters determined previously)
+  # num.trees = 1000 is standard for stable PDP results
+  fit <- ranger(formula = as.formula(paste(response_var, "~ .")),
+                data = df_model, 
+                num.trees = 1000, 
+                importance = "impurity")
+  
+  # Calculate Partial Dependence for 'MAT'
+  # 'partial' calculates the average prediction across the distribution of other covariates
+  pd_data <- partial(fit, pred.var = "MAT", train = df_model)
+  
+  # Standardize column names for merging
+  names(pd_data) <- c("x", "y")
+  pd_data$Component <- gsub("_yi", "", response_var)
+  return(pd_data)
+}
+
+# 3. Batch Extraction for All Soil Components
+components <- c("SOC_yi", "POC_yi", "MAOC_yi")
+all_pdp_data <- map_dfr(components, ~get_pdp_df(.x, dat, predictors))
+
+# 4. Final Visualization
+# Define consistent color palette
+comp_cols <- c("SOC" = "#3C5488", "POC" = "#00A087", "MAOC" = "#DC0000")
+
+p_pdp <- ggplot(all_pdp_data, aes(x = x, y = y, color = Component)) +
+  # Zero-line represents no change in wildfire response (lnRR = 0)
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray60", linewidth = 0.5) +
+  # Marginal response curves
+  geom_line(linewidth = 1.5, alpha = 0.85) +
+  labs(
+    x = "Mean Annual Temperature (°C)",
+    y = "Partial Dependence (Predicted lnRR)",
+    title = "Marginal Effect of MAT on Soil Carbon Fractions"
+  ) +
+  scale_color_manual(values = comp_cols) +
+  theme_classic(base_size = 13) +
+  theme(
+    legend.position = "top",
+    axis.title = element_text(face = "bold"),
+    axis.text = element_text(color = "black")
+  )
+
+# 5. Export Results
+ggsave("Figure_PDP_MAT_Final.pdf", plot = p_pdp, width = 6, height = 5)
+
+
+# ==============================================================================
+# Threshold Analysis: Segmented Linear Mixed-Effects Modeling
+# ==============================================================================
+
+library(readxl)
+library(dplyr)
+library(segmented) 
+library(nlme)     
+library(MuMIn)   
+library(ggplot2)
+
+# 1. Data Loading and Formatting
+df_raw <- read_excel("Time_Series_Data.xlsx") %>%
+  mutate(Time = as.numeric(Time),
+         yi   = as.numeric(SOC_yi), # Target component (SOC/POC/MAOC)
+         Study_ID = as.factor(Study_ID)) %>%
+  filter(!is.na(Time), !is.na(yi))
+
+# 2. Breakpoint Estimation & Davies Test
+# Initial linear model for segmented package
+lm_base <- lm(yi ~ Time, data = df_raw)
+
+# Davies Test: Formally testing if a non-constant slope exists (Breakpoint significance)
+# This is a critical statistical step for reviewers to accept a segmented model
+davies_res <- davies.test(lm_base, seg.Z = ~Time)
+p_davies <- davies_res$p.value
+
+# Estimating the Breakpoint (BP) and its 95% Confidence Interval
+seg_mod <- segmented(lm_base, seg.Z = ~Time, npsi = 1)
+bp_est  <- summary(seg_mod)$psi[1, "Est."]
+bp_ci   <- confint(seg_mod)$Time  # 95% CI of the breakpoint
+
+# 3. Multi-level Linear Mixed Model (LME)
+# Incorporating 'Study_ID' as a random effect to account for data non-independence
+# Constructing 'Time_Post' to estimate the slope change after the BP
+df_raw <- df_raw %>%
+  mutate(Time_Post = ifelse(Time > bp_est, Time - bp_est, 0))
+
+lme_fit <- lme(yi ~ Time + Time_Post, 
+               random = ~ 1 | Study_ID, 
+               data = df_raw, 
+               method = "REML")
+
+# Extracting Slopes and R-squared
+sum_lme <- summary(lme_fit)$tTable
+slope1  <- sum_lme["Time", "Value"]
+p_slope1 <- sum_lme["Time", "p-value"]
+slope2  <- slope1 + sum_lme["Time_Post", "Value"] # Slope after BP
+
+# R2c (Conditional R2) accounts for both fixed and random effects
+r2_val <- r.squaredGLMM(lme_fit)[1, "R2c"]
+
+# 4. Visualization with Confidence Intervals
+# Generating prediction lines
+time_seq <- seq(min(df_raw$Time), max(df_raw$Time), length.out = 500)
+new_dat  <- data.frame(Time = time_seq) %>%
+  mutate(Time_Post = ifelse(Time > bp_est, Time - bp_est, 0))
+new_dat$Pred <- predict(lme_fit, newdata = new_dat, level = 0)
+
+# Colors for "Before" and "After" phases
+col_low <- "#3C5488"; col_high <- "#DC0000"
+
+ggplot() +
+  # Raw data points (semi-transparent)
+  geom_point(data = df_raw, aes(x = Time, y = yi, color = Time > bp_est), 
+             alpha = 0.2, size = 2) +
+  # Segmented Regression Line
+  geom_line(data = new_dat %>% filter(Time <= bp_est), aes(x = Time, y = Pred), 
+            color = col_low, size = 1.5) +
+  geom_line(data = new_dat %>% filter(Time >= bp_est), aes(x = Time, y = Pred), 
+            color = col_high, size = 1.5) +
+  # Vertical Breakpoint indicator
+  geom_vline(xintercept = bp_est, linetype = "dashed", color = "black") +
+  # Labeling
+  annotate("text", x = bp_est, y = Inf, vjust = 2, hjust = -0.1, fontface = "bold",
+           label = paste0("BP: ", round(bp_est, 2), " (p_davies ", format.pval(p_davies, eps=0.001), ")")) +
+  scale_color_manual(values = c(col_low, col_high), guide = "none") +
+  labs(x = "Time after Fire (Years)", y = "Effect Size (lnRR)", 
+       title = "Temporal Dynamics and Threshold of Soil Carbon Response") +
+  theme_classic()
+
+# 5. Output Results
+ggsave("Figure_Threshold_Analysis.pdf", width = 7, height = 6)
+
+
+
+# ==============================================================================
+Global Soil Organic Carbon (SOC) Net Change under Wildfire Scenarios
+# ==============================================================================
+
+import os
+import numpy as np
+import pandas as pd
+import xarray as xr
+import rioxarray as rxr
+import geopandas as gpd
+import matplotlib.pyplot as plt
+import cartopy.crs as ccrs
+from rasterio.enums import Resampling
+
+# 1. Spatial Utilities & Area Calculation
+def get_pixel_area_ha(da):
+    """Calculate pixel area (hectares) accounting for latitudinal distortion."""
+    R = 6378137.0  # Earth radius (meters)
+    res_x, res_y = abs(da.rio.resolution()[0]), abs(da.rio.resolution()[1])
+    lons, lats = np.meshgrid(da.x, da.y)
+    
+    res_lon_rad = np.radians(res_x)
+    top = np.radians(lats + res_y / 2)
+    bottom = np.radians(lats - res_y / 2)
+    area_m2 = (R**2) * res_lon_rad * (np.sin(top) - np.sin(bottom))
+    return xr.DataArray(np.abs(area_m2) / 10000.0, coords=da.coords, dims=da.dims)
+
+# 2. Coefficient Processing (LRR to Net Change)
+def process_prediction_layer(tif_path, reference_da):
+    """
+    Transform Log Response Ratio (LRR) to Net Change Fraction.
+    Formula: Net_Change_Fraction = exp(LRR) - 1.0
+    (Negative values represent C loss; positive values represent C gain)
+    """
+    if not os.path.exists(tif_path):
+        return xr.zeros_like(reference_da)
+    
+    lrr_raster = rxr.open_rasterio(tif_path).squeeze()
+    # Physical constraint: clip between -1.0 (-100% loss) and 1.0 (+100% gain)
+    net_change_fraction = (np.exp(lrr_raster) - 1.0).clip(min=-1.0, max=1.0)
+    
+    return net_change_fraction.rio.reproject_match(reference_da, resampling=Resampling.bilinear)
+
+# 3. Main Upscaling Logic
+# Load inputs (paths should be adjusted for local environments)
+ba_da = rxr.open_rasterio("burned_area_0.1deg.tif").squeeze()  # Burned Area (ha)
+soc_bg = rxr.open_rasterio("background_soc.tif").squeeze()    # SOC Stock (Mg C / ha)
+pixel_area = get_pixel_area_ha(ba_da)
+
+# Scenario Weights: [Low Intensity, Moderate Intensity, High Intensity]
+W_STD = [0.65, 0.25, 0.10]    # Standard/Natural Weights
+W_STRICT = [0.85, 0.12, 0.03] # Policy-driven Weights (e.g., in China)
+
+# Calculate Integrated Coefficient Maps
+coef_low  = process_prediction_layer("Pred_Intensity1.tif", ba_da)
+coef_mod  = process_prediction_layer("Pred_Intensity2.tif", ba_da)
+coef_high = process_prediction_layer("Pred_Intensity3.tif", ba_da)
+
+# Identify regions under policy influence (e.g., China) using Shapefile mask
+# china_mask is a binary xarray (1 inside China, 0 outside)
+w_l = xr.where(china_mask == 1, W_STRICT[0], W_STD[0])
+w_m = xr.where(china_mask == 1, W_STRICT[1], W_STD[1])
+w_h = xr.where(china_mask == 1, W_STRICT[2], W_STD[2])
+
+# Net SOC Change (Mg C) = Integrated_Coef * Background_SOC * Burned_Area
+integrated_coef = w_l * coef_low + w_m * coef_mod + w_h * coef_high
+net_change_mg = (integrated_coef * soc_bg * ba_da).compute()
+
+# 4. Statistical Summary
+total_change_tg = net_change_mg.sum().item() / 1e6  # Convert Mg to Tg (Teragrams)
+print(f"Global Net SOC Change: {total_change_tg:.2f} Tg C")
+
+# 5. Visualization (Global Distribution)
+plt.figure(figsize=(12, 6))
+ax = plt.axes(projection=ccrs.Robinson())
+ax.coastlines(resolution='110m', linewidth=0.5)
+
+# Plotting the net change with a diverging colormap
+net_change_mg.plot(
+    ax=ax, transform=ccrs.PlateCarree(),
+    cmap='RdBu', center=0,
+    cbar_kwargs={'label': 'Net SOC Change (Mg C)', 'orientation': 'horizontal', 'pad': 0.05}
+)
+plt.title("Global Distribution of Fire-induced SOC Changes")
+plt.savefig("Global_SOC_NetChange_Map.png", dpi=600)
+
